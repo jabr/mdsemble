@@ -1,0 +1,189 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["semble"]
+# ///
+"""Wrapper around semble that prints search results as readable markdown.
+
+Two input modes share a single renderer:
+
+  1. JSON on stdin (piped from `semble search`) -- no query given.
+  2. A query path + an indexed codebase, searched directly with the library.
+
+By default the rendered markdown is piped through `mdcat` for colored terminal
+output when stdout is a TTY.  When stdout is redirected/piped, or when
+`--no-color` is passed, plain markdown is emitted so the output stays
+composable in pipelines (and redirectable to disk).
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
+from semble import ContentType, SembleIndex, SearchResult
+
+_CONTENT_TYPES = {
+    "code": ContentType.CODE,
+    "docs": ContentType.DOCS,
+    "config": ContentType.CONFIG,
+    "all": [ContentType.CODE, ContentType.DOCS, ContentType.CONFIG],
+}
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedResult:
+    """Fields needed to render a result, regardless of whether it came from the
+    semble library or a JSON dump."""
+
+    location: str
+    language: str
+    content: str
+    score: float
+
+
+def _from_search_result(r: SearchResult) -> RenderedResult:
+    chunk = r.chunk
+    return RenderedResult(
+        location=chunk.location,
+        language=chunk.language or "",
+        content=chunk.content,
+        score=r.score,
+    )
+
+
+def _from_dict(r: dict) -> RenderedResult:
+    chunk = r.get("chunk") or {}
+    return RenderedResult(
+        location=chunk.get("location") or "",
+        language=chunk.get("language") or "",
+        content=chunk.get("content") or "",
+        score=float(r.get("score", 0.0)),
+    )
+
+
+def render_markdown(query: str, results: Iterable[RenderedResult]) -> str:
+    """Render a query plus results as a single markdown string."""
+    out = io.StringIO()
+    out.write(f'# search: "{query}"\n\n')
+    for r in results:
+        out.write(f"## {r.location} [score: {r.score}]\n")
+        out.write(f"```{r.language}\n")
+        if r.content and not r.content.endswith("\n"):
+            out.write(r.content + "\n")
+        else:
+            out.write(r.content)
+        out.write("```\n\n")
+    return out.getvalue()
+
+
+def _resolve_content(choices: Sequence[str]) -> list[ContentType]:
+    if "all" in choices:
+        return _CONTENT_TYPES["all"]
+    if len(choices) == 1:
+        return [_CONTENT_TYPES[choices[0]]]
+    return [_CONTENT_TYPES[c] for c in choices]
+
+
+def _run_search(args: argparse.Namespace) -> tuple[str, list[RenderedResult]]:
+    """Build an index from *args.path* and search it directly with the library."""
+    content = _resolve_content(args.content)
+    try:
+        index: SembleIndex = (
+            SembleIndex.from_git(args.path, content=content)
+            if args.path.startswith(("http://", "https://"))
+            else SembleIndex.from_path(args.path, content=content)
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    results = index.search(args.query, top_k=args.top_k)
+    return args.query, [_from_search_result(r) for r in results]
+
+
+def _run_stdin_json() -> tuple[str, list[RenderedResult]]:
+    """Parse JSON emitted by `semble search` (or similar) from stdin."""
+    raw = sys.stdin.read()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        print(f"Failed to parse input: {e}", file=sys.stderr)
+        sys.exit(1)
+    query = data.get("query", "")
+    results = [_from_dict(r) for r in data.get("results", [])]
+    return query, results
+
+
+def emit(markdown: str, *, use_color: bool) -> None:
+    """Write *markdown* to stdout, rendering through mdcat when requested.
+
+    Streamed straight to stdout so mdcat can detect the terminal itself (it
+    emits ANSI even when its stdout is a pipe, but detection affects which
+    style extensions -- hyperlinks, truecolor, etc. -- it uses).
+    """
+    if not use_color:
+        sys.stdout.write(markdown)
+        return
+    mdcat = shutil.which("mdcat")
+    if mdcat is None:
+        sys.stdout.write(markdown)
+        return
+    try:
+        subprocess.run(
+            [mdcat], input=markdown, text=True,
+            stdout=sys.stdout, stderr=sys.stderr, check=True,
+        )
+    except subprocess.CalledProcessError:
+        # mdcat failed mid-render; fall back to plain markdown.
+        sys.stdout.write(markdown)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mdsemble",
+        description="Search code with semble and display readable results.",
+    )
+    parser.add_argument(
+        "query", nargs="?",
+        help="Natural language or code query. If omitted, reads semble JSON from stdin.",
+    )
+    parser.add_argument(
+        "path", nargs="?", default=".",
+        help="Local path or git URL (default: current directory).",
+    )
+    parser.add_argument("-k", "--top-k", type=int, default=5, help="Number of results (default: 5).")
+    parser.add_argument(
+        "--content", nargs="+", choices=["code", "docs", "config", "all"], default=["code"],
+        help="Content types to index (default: code).",
+    )
+    parser.add_argument(
+        "--no-color", "--nocolor", dest="no_color", action="store_true",
+        help="Disable mdcat rendering and emit plain markdown.",
+    )
+    return parser
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+
+    if args.query is None:
+        if sys.stdin.isatty():
+            print("Error: query is required when stdin is a terminal.", file=sys.stderr)
+            sys.exit(2)
+        query, results = _run_stdin_json()
+    else:
+        query, results = _run_search(args)
+
+    markdown = render_markdown(query, results)
+    use_color = not args.no_color and sys.stdout.isatty()
+    emit(markdown, use_color=use_color)
+
+
+if __name__ == "__main__":
+    main()
